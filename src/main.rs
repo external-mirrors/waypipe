@@ -2136,7 +2136,7 @@ fn main() -> Result<ExitCode, String> {
         .arg(
             Arg::new("threads")
                 .long("threads")
-                .help("Number of worker threads to use: 0 ⇒ hardware threads/2")
+                .help("Number of worker threads: 0 ⇒ min(16, HW threads/2)")
                 .value_parser(value_parser!(u32))
                 .default_value("0"),
         )

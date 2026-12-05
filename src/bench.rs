@@ -498,7 +498,7 @@ pub fn run_benchmark(opts: &Options, fast_mode: bool) -> Result<(), String> {
     }
 
     let nthreads = if opts.threads == 0 {
-        std::cmp::max(1, std::thread::available_parallelism().unwrap().get() / 2)
+        (std::thread::available_parallelism().unwrap().get() / 2).clamp(1, 16)
     } else {
         opts.threads as usize
     };

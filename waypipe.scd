@@ -121,8 +121,9 @@ compressible as images containing pictures.
 	instance will create. These threads will be used to parallelize compression
 	operations. This flag is passed on to *waypipe server* when given to *waypipe
 	ssh*. The flag also controls the thread count for *waypipe bench*. The default
-	behavior (choosable by setting *T* to _0_) is to use half as many threads
-	as the computer has hardware threads available.
+	behavior (choosable by setting *T* to _0_) is to use either half as many
+	threads	as the computer has hardware threads available, or 16, whichever is
+	smaller.
 
 *--title-prefix P*
 	Prepend *P* to any window titles specified using the XDG shell protocol. In
