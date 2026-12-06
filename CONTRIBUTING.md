@@ -1,24 +1,24 @@
 Contributing guidelines
-===============================================================================
+================================================================================
 
 ## Formatting
 
 To avoid needless time spent formatting things, this project has autoformatting
 set up. Yes, it's often ugly, but after using it long enough you'll forget that
-code can look nice. Python scripts are formatted with ruff[0], C code with
-clang-format[1], and Rust code with `cargo fmt`. The script `autoformat.sh`
-at the root of the directory should format all source code files in the project.
+code can look nice. Python scripts are formatted with ruff[0], Rust code with
+`cargo fmt`, and meson build scripts with `meson fmt`. The script
+`autoformat.sh` at the root of the directory should format all source code files
+in the project.
 
 [0] https://docs.astral.sh/ruff/
-[1] https://clang.llvm.org/docs/ClangFormat.html
 
 ## Comments
 
 Explain precisely that which is not obvious. `/* ... */` is preferred to
-`// ...` for longer comments; the leading `/*` and trailing
-`*/ do not need lines of their own. Use Doxygen style (`/\*\*\`) for functions
-and structs that need commenting, but not to the point where it hinders source
-code readability. Waypipe is not a library.
+`// ...` for longer comments; the leading `/*` and trailing `*/` do not need
+lines of their own. Use Doxygen style (`/**`) for functions and structs that
+need commenting, but not to the point where it hinders source code readability.
+Waypipe is not a library.
 
 ## Memory and errors
 
@@ -46,3 +46,19 @@ allocation failures. (It is relatively easy to test for allocation failure by
 - `printf` should be called with the correct format codes. For example, `%zd`
   for `ssize_t`, and the `PRIu32` macro for `uint32_t`.
 - Avoid unnecessary casts.
+
+## Merge requests
+
+- Machine-generated text in the MR description should be quoted. Otherwise, the
+  text you have written risks being granted the same consideration.
+- It is often helpful if you explain _why_ you are suggesting a change, because
+  often there may be a simpler or more maintainable solution elsewhere in the
+  codebase or in some other program.
+
+## Commits
+
+- Commit messages should be clearly written and include an explanation of the
+  changes, if necessary (the rationale for the change is is unclear or it is not
+  obvious from the diff what was changed.)
+- Commit messages should not advertise the tools used to create the changes, nor
+  do they need to describe the process by which the issue was found.
