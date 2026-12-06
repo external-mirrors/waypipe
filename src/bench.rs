@@ -497,11 +497,7 @@ pub fn run_benchmark(opts: &Options, fast_mode: bool) -> Result<(), String> {
         img_results.push((imgspeed_diff.0, imgspeed_apply.0, imgratio));
     }
 
-    let nthreads = if opts.threads == 0 {
-        (std::thread::available_parallelism().unwrap().get() / 2).clamp(1, 16)
-    } else {
-        opts.threads as usize
-    };
+    let nthreads = opts.threads.get();
     println!(
         "With {} threads, estimated time for a 32 MB (4k) image transfer, assuming:",
         nthreads

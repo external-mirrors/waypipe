@@ -2382,12 +2382,21 @@ fn main() -> Result<ExitCode, String> {
         }
     }
 
+    let nthreads: u32 = if *threads == 0 {
+        (std::thread::available_parallelism().unwrap().get() / 2)
+            .clamp(1, 16)
+            .try_into()
+            .unwrap()
+    } else {
+        *threads
+    };
+
     let opts = Options {
         debug: *debug,
         no_gpu: *no_gpu || cfg!(not(any(feature = "dmabuf", feature = "gbmfallback"))),
         compression,
         video,
-        threads: *threads,
+        threads: nthreads.try_into().expect("positive"),
         title_prefix: (*title_prefix).clone(),
         drm_node: drm_node.cloned(),
         test_skip_vulkan,

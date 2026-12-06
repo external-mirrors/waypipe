@@ -42,6 +42,7 @@ use nix::unistd;
 use std::cell::RefCell;
 use std::collections::{btree_map, BTreeMap, BTreeSet, VecDeque};
 use std::io::{IoSlice, IoSliceMut};
+use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -5924,7 +5925,7 @@ pub struct Options {
     /** If set, video encoding type to try to send */
     pub video: VideoSetting,
     /** Number of worker threads to use for diff/compression operations; 0=autoselect */
-    pub threads: u32,
+    pub threads: NonZeroU32,
     /** A valid utf8 string with which to prefix xdg toplevel titles */
     pub title_prefix: String,
     /* If true, filter out protocols and messages using dmabufs */
@@ -6045,11 +6046,7 @@ pub fn main_interface_loop(
         wake_fd: wake_w,
     };
 
-    let nthreads = if opts.threads == 0 {
-        std::cmp::max(1, std::thread::available_parallelism().unwrap().get() / 2)
-    } else {
-        opts.threads as usize
-    };
+    let nthreads = opts.threads.get();
 
     let tasksys_ref: &TaskSystem = &tasksys;
     let ret = std::thread::scope(|scope| {
