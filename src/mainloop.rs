@@ -1673,6 +1673,10 @@ fn process_sfd_msg(
                     Ok(())
                 }
                 ShadowFdVariant::File(data) => {
+                    if data.readonly {
+                        return Err(tag!("Applying BufferFill to readonly ShadowFd"));
+                    }
+
                     data.pending_apply_tasks += 1;
                     let t = DecompTask {
                         sequence: None,
@@ -2155,12 +2159,13 @@ fn process_sfd_msg(
             drop(sfd);
             if delete {
                 // TODO: make a drop_list for sfd items, like for collect_updates
-                let pos = glob
+                if let Some(pos) = glob
                     .pipes
                     .iter()
                     .position(|x| x.borrow().remote_id == remote_id)
-                    .unwrap();
-                glob.pipes.remove(pos);
+                {
+                    glob.pipes.remove(pos);
+                }
                 map.remove(&remote_id);
             }
 
