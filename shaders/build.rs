@@ -29,6 +29,7 @@ fn main() {
 
     for shader in shaders {
         let args: &[&OsStr] = &[
+            OsStr::new("--target-env=vulkan1.3"),
             OsStr::new("-O"),
             OsStr::new("-fshader-stage=compute"),
             shader.as_os_str(),
