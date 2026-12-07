@@ -9,6 +9,7 @@ use ash::vk::Handle;
 use ash::*;
 use log::{debug, error};
 use std::ffi::{c_char, c_int, CStr};
+use std::num::NonZeroU32;
 use std::ptr::slice_from_raw_parts;
 use std::sync::{Arc, Mutex};
 use waypipe_ffmpeg_wrapper::{
@@ -17,7 +18,8 @@ use waypipe_ffmpeg_wrapper::{
     AVPixelFormat_AV_PIX_FMT_NONE, AVPixelFormat_AV_PIX_FMT_NV12, AVPixelFormat_AV_PIX_FMT_VULKAN,
     AVPixelFormat_AV_PIX_FMT_YUV420P, AVRational, AVVkFrame, AVVulkanDeviceContext,
     AVVulkanFramesContext, VkStructureType_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-    AV_LOG_VERBOSE, AV_LOG_WARNING, AV_NUM_DATA_POINTERS, LIBAVCODEC_VERSION_MAJOR,
+    AV_CODEC_FLAG_LOW_DELAY, AV_LOG_VERBOSE, AV_LOG_WARNING, AV_NUM_DATA_POINTERS, FF_THREAD_SLICE,
+    LIBAVCODEC_VERSION_MAJOR,
 };
 use waypipe_shaders::{NV12_IMG_TO_RGB, RGB_TO_NV12_IMG, RGB_TO_YUV420_BUF, YUV420_BUF_TO_RGB};
 
@@ -1153,6 +1155,7 @@ fn create_dmabuf_view(img: &VulkanDmabuf) -> Result<vk::ImageView, String> {
 pub fn setup_video_decode_hw(
     img: &Arc<VulkanDmabuf>,
     fmt: VideoFormat,
+    thread_count: NonZeroU32,
 ) -> Result<VideoDecodeState, String> {
     let video = img.vulk.video.as_ref().unwrap();
 
@@ -1181,6 +1184,11 @@ pub fn setup_video_decode_hw(
             // todo: need to ensure video bindings are not moved; do Arc<Pin> ?
             cr.opaque = &video.bindings as *const ffmpeg as *mut _;
             cr.get_format = Some(pick_video_format_hw);
+
+            // TODO: make the context share Waypipe's worker pool
+            cr.thread_count = thread_count.get().min(c_int::MAX as _).try_into().unwrap();
+            cr.thread_type = FF_THREAD_SLICE as _;
+            cr.flags |= AV_CODEC_FLAG_LOW_DELAY as c_int;
 
             (cr.width, cr.height) = (awidth, aheight);
         }
@@ -1227,6 +1235,7 @@ unsafe extern "C" fn pick_video_format_sw(_ctx: *mut AVCodecContext, fmts: *cons
 pub fn setup_video_decode_sw(
     img: &Arc<VulkanDmabuf>,
     fmt: VideoFormat,
+    thread_count: NonZeroU32,
 ) -> Result<VideoDecodeState, String> {
     let video = img.vulk.video.as_ref().unwrap();
     let decoder: *const AVCodec = match fmt {
@@ -1246,10 +1255,14 @@ pub fn setup_video_decode_sw(
             cr.opaque = &video.bindings as *const ffmpeg as *mut _;
             cr.get_format = Some(pick_video_format_sw);
 
+            // TODO: make the context share Waypipe's worker pool
+            cr.thread_count = thread_count.get().min(c_int::MAX as _).try_into().unwrap();
+            cr.thread_type = FF_THREAD_SLICE as _;
+            cr.flags |= AV_CODEC_FLAG_LOW_DELAY as c_int;
+
             (cr.width, cr.height) = align_size(img.width, img.height, fmt);
         }
 
-        /* ctx->get_format will be called to do setup work once a packet is received */
         avcodec_open(&video.bindings, ctx, decoder, std::ptr::null_mut())?;
 
         let output_image_view = create_dmabuf_view(img)?;
@@ -1275,6 +1288,7 @@ const MIN_AV1_HW_ENC_SIZE: (u32, u32) = (128, 128);
 pub fn setup_video_decode(
     img: &Arc<VulkanDmabuf>,
     fmt: VideoFormat,
+    thread_count: NonZeroU32,
 ) -> Result<VideoDecodeState, String> {
     assert!(img.can_store_and_sample);
     let video = img.vulk.video.as_ref().unwrap();
@@ -1289,9 +1303,9 @@ pub fn setup_video_decode(
     };
 
     if can_hw_decode {
-        setup_video_decode_hw(img, fmt)
+        setup_video_decode_hw(img, fmt, thread_count)
     } else {
-        setup_video_decode_sw(img, fmt)
+        setup_video_decode_sw(img, fmt, thread_count)
     }
 }
 
@@ -2221,6 +2235,7 @@ pub fn setup_video_encode_hw(
     img: &Arc<VulkanDmabuf>,
     fmt: VideoFormat,
     bpf: Option<f32>,
+    thread_count: NonZeroU32,
 ) -> Result<VideoEncodeState, String> {
     let video = img.vulk.video.as_ref().unwrap();
 
@@ -2286,6 +2301,11 @@ pub fn setup_video_encode_hw(
             cr.delay = 0;
             cr.max_b_frames = 0;
 
+            // TODO: make the context share Waypipe's worker pool
+            cr.thread_count = thread_count.get().min(c_int::MAX as _).try_into().unwrap();
+            cr.thread_type = FF_THREAD_SLICE as _;
+            cr.flags |= AV_CODEC_FLAG_LOW_DELAY as c_int;
+
             // todo: instead of bpf, use a 'bpp' -- bits-per-pixel equivalent, which scales
             // properly with image size. Or crf?
             let b = bpf.unwrap_or(1e5);
@@ -2332,6 +2352,7 @@ pub fn setup_video_encode_sw(
     img: &Arc<VulkanDmabuf>,
     fmt: VideoFormat,
     bpf: Option<f32>,
+    thread_count: NonZeroU32,
 ) -> Result<VideoEncodeState, String> {
     let video = img.vulk.video.as_ref().unwrap();
 
@@ -2369,6 +2390,11 @@ pub fn setup_video_encode_sw(
             /* Streaming, no latency, only I and P frames */
             cr.delay = 0;
             cr.max_b_frames = 0;
+
+            // TODO: make the context share Waypipe's worker pool
+            cr.thread_count = thread_count.get().min(c_int::MAX as _).try_into().unwrap();
+            cr.thread_type = FF_THREAD_SLICE as _;
+            cr.flags |= AV_CODEC_FLAG_LOW_DELAY as c_int;
 
             // todo: instead of bpf, use a 'bpp' -- bits-per-pixel equivalent, which scales
             // properly with image size. Or crf?
@@ -2423,6 +2449,7 @@ pub fn setup_video_encode(
     img: &Arc<VulkanDmabuf>,
     fmt: VideoFormat,
     bpf: Option<f32>,
+    thread_count: NonZeroU32,
 ) -> Result<VideoEncodeState, String> {
     assert!(img.can_store_and_sample);
     let video = img.vulk.video.as_ref().unwrap();
@@ -2440,9 +2467,9 @@ pub fn setup_video_encode(
         }
     };
     if can_hw_encode {
-        setup_video_encode_hw(img, fmt, bpf)
+        setup_video_encode_hw(img, fmt, bpf, thread_count)
     } else {
-        setup_video_encode_sw(img, fmt, bpf)
+        setup_video_encode_sw(img, fmt, bpf, thread_count)
     }
 }
 
@@ -3453,6 +3480,7 @@ fn test_video(try_hardware: bool) {
 
         /* Test relatively small image sizes, since many formats will be tested */
         let sizes: [(usize, usize); 2] = [(63, 65), (1, 1)];
+        let nthreads = NonZeroU32::new(1).unwrap();
 
         for video_format in [VideoFormat::H264, VideoFormat::VP9, VideoFormat::AV1] {
             let mut format_modifiers = Vec::<(u32, u64, bool)>::new();
@@ -3506,9 +3534,11 @@ fn test_video(try_hardware: bool) {
                             .unwrap();
                     drop(planes);
 
-                    let enc_state =
-                        Arc::new(setup_video_encode(&dmabuf1, video_format, None).unwrap());
-                    let dec_state = Arc::new(setup_video_decode(&dmabuf2, video_format).unwrap());
+                    let enc_state = Arc::new(
+                        setup_video_encode(&dmabuf1, video_format, None, nthreads).unwrap(),
+                    );
+                    let dec_state =
+                        Arc::new(setup_video_decode(&dmabuf2, video_format, nthreads).unwrap());
 
                     println!(
                         "Enc is sw: {}, Dec is sw: {}",

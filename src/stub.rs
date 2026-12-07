@@ -307,6 +307,7 @@ pub use gbm_stub::*;
 
 #[cfg(not(feature = "video"))]
 mod video_stub {
+    use std::num::NonZeroU32;
     use std::sync::Arc;
 
     #[cfg(feature = "dmabuf")]
@@ -337,6 +338,7 @@ mod video_stub {
     pub fn setup_video_decode(
         img: &Arc<VulkanDmabuf>,
         fmt: VideoFormat,
+        threads: NonZeroU32,
     ) -> Result<VideoDecodeState, &'static str> {
         unreachable!();
     }
@@ -344,6 +346,7 @@ mod video_stub {
         img: &Arc<VulkanDmabuf>,
         fmt: VideoFormat,
         bpf: Option<f32>,
+        threads: NonZeroU32,
     ) -> Result<VideoEncodeState, &'static str> {
         unreachable!();
     }

@@ -94,11 +94,13 @@ fn main() {
     ];
 
     let vars = &[
+        "AV_CODEC_FLAG_LOW_DELAY",
         "AV_LOG_TRACE",
         "AV_LOG_VERBOSE",
         "AV_LOG_INFO",
         "AV_LOG_WARNING",
         "AV_NUM_DATA_POINTERS",
+        "FF_THREAD_SLICE",
         "LIBAVUTIL_VERSION_MAJOR",
         "LIBAVCODEC_VERSION_MAJOR",
     ];

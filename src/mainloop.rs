@@ -1239,6 +1239,7 @@ pub fn translate_dmabuf_fd(
                         &buf,
                         f,
                         opts.video.bits_per_frame,
+                        opts.threads,
                     )?))
                 } else {
                     None
@@ -1909,7 +1910,7 @@ fn process_sfd_msg(
 
             let drm_modifier = add_planes[0].modifier;
 
-            let video_decode_state = setup_video_decode(&buf, vid_type)?;
+            let video_decode_state = setup_video_decode(&buf, vid_type, glob.opts.threads)?;
 
             let sfd = Rc::new(RefCell::new(ShadowFd {
                 remote_id,
