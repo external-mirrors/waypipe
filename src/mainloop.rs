@@ -4978,7 +4978,7 @@ fn loop_inner<'a>(
     chanfd: &OwnedFd,
     progfd: &OwnedFd,
     pollmask: &signal::SigSet,
-    sigint_received: &AtomicBool,
+    signal_received: &AtomicBool,
 ) -> Result<(), String> {
     let mut vulkan_wait_state: Option<Arc<VulkanWaitThread>> = None;
     let mut _vulkan_wait_thread_shutdown: Option<VulkanWaitThreadShutdown> = None;
@@ -5272,8 +5272,8 @@ fn loop_inner<'a>(
         drop(timeline_refs);
         drop(dmabuf_refs);
 
-        if sigint_received.load(Ordering::Acquire) {
-            error!("SIGINT");
+        if signal_received.load(Ordering::Acquire) {
+            error!("SIGINT or SIGTERM");
             break;
         }
 
@@ -5765,7 +5765,7 @@ fn loop_end_to_channel(
     from_way: &mut FromWayland,
     chanfd: &OwnedFd,
     pollmask: &signal::SigSet,
-    sigint_received: &AtomicBool,
+    signal_received: &AtomicBool,
     send_close_msg: bool,
 ) -> Result<(), String> {
     let mut endmsg = Vec::new();
@@ -5800,8 +5800,8 @@ fn loop_end_to_channel(
             assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
         }
 
-        if sigint_received.load(Ordering::Acquire) {
-            error!("SIGINT");
+        if signal_received.load(Ordering::Acquire) {
+            error!("SIGINT or SIGTERM");
             break;
         }
 
@@ -5841,7 +5841,7 @@ fn loop_error_to_wayland(
     from_chan: &mut FromChannel,
     progfd: &OwnedFd,
     pollmask: &signal::SigSet,
-    sigint_received: &AtomicBool,
+    signal_received: &AtomicBool,
 ) -> Result<(), String> {
     let err = format!("waypipe-server internal error: {}", error);
     let mut errmsg = Vec::new();
@@ -5861,8 +5861,8 @@ fn loop_error_to_wayland(
             assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
         }
 
-        if sigint_received.load(Ordering::Acquire) {
-            error!("SIGINT");
+        if signal_received.load(Ordering::Acquire) {
+            error!("SIGINT or SIGTERM");
             break;
         }
 
@@ -5950,7 +5950,7 @@ pub fn main_interface_loop(
     init_wire_version: u32,
     on_display_side: bool,
     pollmask: signal::SigSet,
-    sigint_received: &AtomicBool,
+    signal_received: &AtomicBool,
 ) -> Result<(), String> {
     debug!("Entered main loop");
 
@@ -6079,7 +6079,7 @@ pub fn main_interface_loop(
             &chanfd,
             &progfd,
             &pollmask,
-            sigint_received,
+            signal_received,
         );
 
         /* Ask worker threads to stop processing now. (This is implemented using Drop to
@@ -6095,7 +6095,7 @@ pub fn main_interface_loop(
                     &mut from_way,
                     &chanfd,
                     &pollmask,
-                    sigint_received,
+                    signal_received,
                     !glob.has_received_close,
                 )
             } else {
@@ -6104,14 +6104,14 @@ pub fn main_interface_loop(
                     &mut from_chan,
                     &progfd,
                     &pollmask,
-                    sigint_received,
+                    signal_received,
                 );
                 let y = loop_end_to_channel(
                     None,
                     &mut from_way,
                     &chanfd,
                     &pollmask,
-                    sigint_received,
+                    signal_received,
                     !glob.has_received_close,
                 );
                 x.and(y)
@@ -6122,7 +6122,7 @@ pub fn main_interface_loop(
                 &mut from_way,
                 &chanfd,
                 &pollmask,
-                sigint_received,
+                signal_received,
                 !glob.has_received_close,
             )
         };

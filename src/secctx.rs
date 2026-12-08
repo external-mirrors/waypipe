@@ -5,19 +5,138 @@ use crate::util::*;
 use crate::wayland::*;
 use crate::wayland_gen::*;
 use log::debug;
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags};
+use nix::sys::signal;
 use nix::sys::socket;
+use nix::unistd;
 use std::io::{Cursor, IoSlice, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-fn read_event(connection: &OwnedFd) -> Result<Vec<u8>, String> {
+/** Given nonblocking `fd`, read exactly enough to fill `data`, or return error.
+ * This blocks until completion or error. Returns Err(None) on EOF, or Err(EINTR)
+ * if interrupted by a signal that sets `signal_received`. */
+fn read_exact_or_signal(
+    fd: &OwnedFd,
+    data: &mut [u8],
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
+) -> Result<(), Option<nix::Error>> {
+    let mut offset = 0;
+    while offset < data.len() {
+        let mut pfds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+        let res = nix::poll::ppoll(&mut pfds, None, Some(pollmask));
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Err(Some(Errno::EINTR));
+        }
+
+        if let Err(errno) = res {
+            assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
+            continue;
+        }
+
+        let rev = pfds[0].revents().unwrap();
+        if rev.contains(PollFlags::POLLERR) {
+            return Err(Some(Errno::EIO));
+        }
+        if !rev.contains(PollFlags::POLLIN) {
+            continue;
+        }
+
+        match unistd::read(fd, &mut data[offset..]) {
+            Ok(s) => {
+                if s == 0 {
+                    return Err(None);
+                }
+                offset += s;
+            }
+            Err(Errno::EINTR) | Err(Errno::EAGAIN) => {
+                continue;
+            }
+            Err(code) => {
+                return Err(Some(code));
+            }
+        }
+    }
+    Ok(())
+}
+
+/** Given nonblocking `fd`, send the requested (short) message or return error.
+ *
+ * The message must be short enough that the kernel will certainly fit it into
+ * its buffer. This blocks until completion or error. Returns Err(EINTR)
+ * if interrupted by a signal that sets `signal_received`. */
+fn sendmsg_or_signal(
+    fd: &OwnedFd,
+    data: &[u8],
+    fds: &[RawFd],
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
+) -> Result<(), nix::Error> {
+    let iovs = [IoSlice::new(data)];
+    let cmsgs = [nix::sys::socket::ControlMessage::ScmRights(fds)];
+
+    loop {
+        let mut pfds = [PollFd::new(fd.as_fd(), PollFlags::POLLOUT)];
+        let res = nix::poll::ppoll(&mut pfds, None, Some(pollmask));
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Err(Errno::EINTR);
+        }
+
+        if let Err(errno) = res {
+            assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
+            continue;
+        }
+
+        let rev = pfds[0].revents().unwrap();
+        if rev.contains(PollFlags::POLLERR) {
+            return Err(Errno::EIO);
+        }
+        if rev.contains(PollFlags::POLLHUP) {
+            return Err(Errno::EPIPE);
+        }
+
+        if !rev.contains(PollFlags::POLLOUT) {
+            continue;
+        }
+
+        match socket::sendmsg::<()>(
+            fd.as_raw_fd(),
+            &iovs,
+            if fds.is_empty() { &[] } else { &cmsgs },
+            nix::sys::socket::MsgFlags::empty(),
+            None,
+        ) {
+            Ok(s) => {
+                assert!(s == data.len());
+                return Ok(());
+            }
+            Err(Errno::EINTR) | Err(Errno::EAGAIN) => {
+                continue;
+            }
+            Err(x) => {
+                return Err(x);
+            }
+        }
+    }
+}
+
+fn read_event(
+    connection: &OwnedFd,
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
+) -> Result<Vec<u8>, String> {
     let mut msg = vec![0; 8];
-    read_exact(connection, &mut msg)
+    read_exact_or_signal(connection, &mut msg, pollmask, signal_received)
         .map_err(|x| tag!("Reading from compositor failed: {:?}", x))?;
 
     let (_object_id, length, _opcode) = parse_wl_header(&msg);
     msg.resize(length, 0);
 
-    read_exact(connection, &mut msg[8..])
+    read_exact_or_signal(connection, &mut msg[8..], pollmask, signal_received)
         .map_err(|x| tag!("Reading from compositor failed: {:?}", x))?;
     Ok(msg)
 }
@@ -25,13 +144,15 @@ fn read_event(connection: &OwnedFd) -> Result<Vec<u8>, String> {
 /**
  * Set up a security context.
  *
- * `connection` is a blocking socket connecting to the compositor.
+ * `connection` is a nonblocking socket connecting to the compositor.
  */
 pub fn provide_secctx(
     connection: OwnedFd,
     app_id: &str,
     listen_fd: OwnedFd,
     close_fd: OwnedFd,
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
 ) -> Result<(), String> {
     let mut tmp = [0_u8; 64];
     let tmp_len = tmp.len();
@@ -42,13 +163,13 @@ pub fn provide_secctx(
     write_req_wl_display_get_registry(&mut dst, display, registry);
     write_req_wl_display_sync(&mut dst, display, callback);
     let msg_len = tmp_len - dst.len();
-    let msg = &tmp[..msg_len];
 
     debug!("Requesting compositor globals");
-    write_exact(&connection, msg).map_err(|x| tag!("Failed to write to compositor: {:?}", x))?;
+    sendmsg_or_signal(&connection, &tmp[..msg_len], &[], pollmask, signal_received)
+        .map_err(|x| tag!("Failed to write to compositor: {:?}", x))?;
 
     let secctx_name: u32 = loop {
-        let msg = read_event(&connection)?;
+        let msg = read_event(&connection, pollmask, signal_received)?;
         let (object_id, _length, opcode) = parse_wl_header(&msg);
 
         if object_id == callback {
@@ -98,35 +219,20 @@ pub fn provide_secctx(
     write_req_wl_display_sync(&mut dst, display, callback2);
 
     let msg_len = tmp_len - dst.len();
-    let iovs = [IoSlice::new(&tmp[..msg_len])];
     let fds = [listen_fd.as_raw_fd(), close_fd.as_raw_fd()];
-    let cmsgs = [nix::sys::socket::ControlMessage::ScmRights(&fds)];
-
     debug!(
         "Setting security context with app_id: {}, instance id {}",
         app_id,
         std::str::from_utf8(&pid_str[..pid_len]).unwrap()
     );
-    loop {
-        match socket::sendmsg::<()>(
-            connection.as_raw_fd(),
-            &iovs,
-            &cmsgs,
-            nix::sys::socket::MsgFlags::empty(),
-            None,
-        ) {
-            Ok(s) => {
-                assert!(s == msg_len);
-                break;
-            }
-            Err(nix::errno::Errno::EINTR) => {
-                continue;
-            }
-            Err(x) => {
-                return Err(tag!("Failed to write to compositor: {:?}", x));
-            }
-        }
-    }
+    sendmsg_or_signal(
+        &connection,
+        &tmp[..msg_len],
+        &fds,
+        pollmask,
+        signal_received,
+    )
+    .map_err(|x| tag!("Failed to write to compositor: {:?}", x))?;
     drop(close_fd);
     drop(listen_fd);
 
@@ -135,7 +241,7 @@ pub fn provide_secctx(
      * has the misbehavior of dropping trailing messages when the connection closes,
      * so a roundtrip is necessary to verify arrival. */
     loop {
-        let msg = read_event(&connection)?;
+        let msg = read_event(&connection, pollmask, signal_received)?;
         let (object_id, _length, opcode) = parse_wl_header(&msg);
         let opcode = MethodId::Event(opcode);
 

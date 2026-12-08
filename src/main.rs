@@ -235,19 +235,16 @@ impl fmt::Display for VSockConfig {
 }
 
 /** Wait for the child process to complete, and translate its exit status into an exit code */
-fn wait_for_child(child: Option<std::process::Child>) -> Result<ExitCode, String> {
-    let Some(mut c) = child else {
-        return Ok(ExitCode::SUCCESS);
-    };
-
-    debug!("Waiting for child process {} to reveal status", c.id());
-    let status = c
+fn wait_for_child(mut child: std::process::Child) -> Result<ExitCode, String> {
+    debug!("Waiting for child process {} to reveal status", child.id());
+    let status = child
         .wait()
         .map_err(|e| tag!("Failed to wait for command completion: {}", e))?;
     debug!("Status received");
 
-    let status = wait::WaitStatus::from_raw(unistd::Pid::from_raw(c.id() as _), status.into_raw())
-        .map_err(|_| tag!("Failed to parse child exit status"))?;
+    let status =
+        wait::WaitStatus::from_raw(unistd::Pid::from_raw(child.id() as _), status.into_raw())
+            .map_err(|_| tag!("Failed to parse child exit status"))?;
     match status {
         wait::WaitStatus::Exited(_pid, code) => Ok(ExitCode::from(code as u8)),
         wait::WaitStatus::Signaled(_pid, sig, _coredumped) => {
@@ -413,15 +410,15 @@ fn handle_server_conn(
     set_nonblock(&wayland_fd)?;
 
     ignore_sigpipe()?;
-    let (sigmask, sigint_received) = setup_sigint_handler()?;
+    let (_origmask, pollmask, signal_received) = setup_siginterm_handler()?;
     mainloop::main_interface_loop(
         link_fd,
         wayland_fd,
         opts,
         MIN_PROTOCOL_VERSION,
         false,
-        sigmask,
-        sigint_received,
+        pollmask,
+        signal_received,
     )
 }
 
@@ -695,15 +692,26 @@ fn ignore_sigpipe() -> Result<(), String> {
     Ok(())
 }
 
-/** Setup a SIGINT handler, and return a modified poll mask in which SIGINT is not blocked. */
-fn setup_sigint_handler() -> Result<(signal::SigSet, &'static AtomicBool), String> {
-    /* Block SIGINT, except when polling; this prevents a race in which SIGINT is received outside the poll. */
+/** Abbreviation for the signal mask for signal::SIGINT | signal::SIGTERM */
+fn siginterm_mask() -> signal::SigSet {
     let mut mask = signal::SigSet::empty();
     mask.add(signal::SIGINT);
-    let mut pollmask = mask
+    mask.add(signal::SIGTERM);
+    mask
+}
+
+/** Setup a SIGINT + SIGTERM handler, block both signals, and return the original signal mask,
+ * plus a modified mask where both signals are not blocked.
+ */
+fn setup_siginterm_handler() -> Result<(signal::SigSet, signal::SigSet, &'static AtomicBool), String>
+{
+    let origmask = siginterm_mask()
         .thread_swap_mask(signal::SigmaskHow::SIG_BLOCK)
         .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
-    pollmask.remove(signal::SIGINT);
+    let mut pollmask = origmask;
+    for sig in siginterm_mask().iter() {
+        pollmask.remove(sig);
+    }
 
     let sigaction = signal::SigAction::new(
         signal::SigHandler::Handler(sigint_handler),
@@ -711,28 +719,27 @@ fn setup_sigint_handler() -> Result<(signal::SigSet, &'static AtomicBool), Strin
         signal::SigSet::empty(),
     );
     unsafe {
-        // SAFETY: this is only called once, so existing signal handler is being overwritten;
-        // Also, sigint_handler is async signal safe
+        // SAFETY: these are only called once, so no existing signal handler
+        // is being overwritten. Also, sigint_handler is async signal safe.
         signal::sigaction(signal::Signal::SIGINT, &sigaction)
+            .map_err(|x| tag!("Failed to set sigaction: {}", x))?;
+        signal::sigaction(signal::Signal::SIGTERM, &sigaction)
             .map_err(|x| tag!("Failed to set sigaction: {}", x))?;
     }
 
-    Ok((pollmask, &SIGINT_RECEIVED))
+    Ok((origmask, pollmask, &SIGINT_RECEIVED))
 }
 
-/* Setup a SIGCHLD handler, block SIGCHLD for the current thread, and return the
- * modified poll mask in which SIGCHLD is not blocked.
+/* Setup a SIGCHLD handler and block SIGCHLD for the current thread.
  *
  * This should be called after spawning any subprocesses, to avoid having them
  * inherit signal disposition changes.
  */
-fn setup_sigchld_handler() -> Result<signal::SigSet, String> {
+fn setup_sigchld_handler() -> Result<(), String> {
     let mut mask = signal::SigSet::empty();
     mask.add(signal::SIGCHLD);
-    let mut pollmask = mask
-        .thread_swap_mask(signal::SigmaskHow::SIG_BLOCK)
+    mask.thread_block()
         .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
-    pollmask.remove(signal::SIGCHLD);
 
     let sigaction = signal::SigAction::new(
         signal::SigHandler::Handler(noop_signal_handler),
@@ -744,7 +751,7 @@ fn setup_sigchld_handler() -> Result<signal::SigSet, String> {
         signal::sigaction(signal::Signal::SIGCHLD, &sigaction)
             .map_err(|x| tag!("Failed to set sigaction: {}", x))?;
     }
-    Ok(pollmask)
+    Ok(())
 }
 
 /** Check connection header and run the main proxy loop for a new
@@ -816,15 +823,15 @@ fn handle_client_conn(link_fd: OwnedFd, wayland_fd: OwnedFd, opts: &Options) -> 
     set_nonblock(&wayland_fd)?;
 
     ignore_sigpipe()?;
-    let (sigmask, sigint_received) = setup_sigint_handler()?;
+    let (_origmask, pollmask, signal_received) = setup_siginterm_handler()?;
     mainloop::main_interface_loop(
         link_fd,
         wayland_fd,
         opts,
         min_version,
         true,
-        sigmask,
-        sigint_received,
+        pollmask,
+        signal_received,
     )
 }
 
@@ -861,6 +868,7 @@ fn spawn_connection_handler(
         process.env("WAYLAND_DISPLAY", disp);
     }
 
+    /* Note: no process mask change is needed, this will configure the mask itself */
     let child = process.spawn().map_err(|x| {
         tag!(
             "Failed to run connection subprocess with path {:?}: {}",
@@ -907,7 +915,7 @@ fn run_server_oneshot(
 
     handle_server_conn(link_fd, sock1, options, None)?;
 
-    let exit = wait_for_child(Some(cmd_child))?;
+    let exit = wait_for_child(cmd_child)?;
     debug!("Done");
     Ok(exit)
 }
@@ -1286,6 +1294,9 @@ fn run_server_inner(
     mut opt_xsock: Option<XSocketInfo>,
     opt_xchild: &mut Option<std::process::Child>,
     connections: &mut BTreeMap<u32, std::process::Child>,
+    origmask: signal::SigSet,
+    mut pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
 ) -> Result<ExitCode, String> {
     let mut command = std::process::Command::new(command_with_args[0]);
     command
@@ -1314,13 +1325,27 @@ fn run_server_inner(
             .map_err(|x| tag!("Failed to listen to socket: {}", x))?;
     }
 
-    let cmd_child: std::process::Child = command
+    origmask
+        .thread_set_mask()
+        .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
+
+    let cmd_child = command
         .spawn()
         .map_err(|x| tag!("Failed to run program {:?}: {}", command_with_args[0], x))?;
+    let cmd_child_pid = cmd_child.id();
+
+    (origmask | siginterm_mask())
+        .thread_set_mask()
+        .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
+    if signal_received.load(Ordering::Relaxed) {
+        debug!("Received SIGINT or SIGTERM");
+        return Ok(ExitCode::FAILURE);
+    }
 
     /* Block SIGCHLD _after_ spawning subprocess, to avoid having cmd_child inherit
      * signal disposition changes; note this process should be single threaded. */
-    let pollmask = setup_sigchld_handler()?;
+    setup_sigchld_handler()?;
+    pollmask.remove(signal::SIGCHLD);
 
     let self_path = env::current_exe()
         .map_err(|x| tag!("Failed to lookup path to own executable: {}", x))?
@@ -1348,8 +1373,8 @@ fn run_server_inner(
                         }
                     };
                     if let Some(pid) = opid {
-                        if pid.as_raw() as u32 == cmd_child.id() {
-                            let ret = wait_for_child(Some(cmd_child))?;
+                        if pid.as_raw() as u32 == cmd_child_pid {
+                            let ret = wait_for_child(cmd_child)?;
                             debug!("Exiting, main command has stopped");
                             return Ok(ret);
                         }
@@ -1371,7 +1396,7 @@ fn run_server_inner(
                     }
                 }
                 Err(Errno::ECHILD) => {
-                    return Err(tag!("waitid reports no unwaited for children, but main command {}'s status never found", cmd_child.id()))
+                    return Err(tag!("waitid reports no unwaited for children, but main command {}'s status never found", cmd_child_pid))
                 }
                 Err(errno) => {
                     assert!(errno == Errno::EINTR);
@@ -1404,6 +1429,11 @@ fn run_server_inner(
         };
 
         let res = nix::poll::ppoll(pfds, None, Some(pollmask));
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Ok(ExitCode::FAILURE);
+        }
+
         if let Err(errno) = res {
             assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
             continue;
@@ -1431,6 +1461,10 @@ fn run_server_inner(
             let xsock = opt_xsock.take().unwrap();
             debug!("X connection received, trying to spawn xwayland-satellite");
 
+            origmask
+                .thread_set_mask()
+                .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
+
             match spawn_xwls_handler(display_short, xsock) {
                 Ok(c) => *opt_xchild = Some(c),
                 Err(e) => {
@@ -1442,6 +1476,14 @@ fn run_server_inner(
                         e
                     );
                 }
+            }
+
+            (origmask | siginterm_mask() | signal::SIGCHLD)
+                .thread_set_mask()
+                .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
+            if signal_received.load(Ordering::Relaxed) {
+                debug!("Received SIGINT or SIGTERM");
+                return Ok(ExitCode::FAILURE);
             }
         }
 
@@ -1492,6 +1534,8 @@ fn run_server_multi(
     let mut conn_strings = Vec::new();
     let conn_args = build_connection_command(&mut conn_strings, socket_path, options, false, false);
 
+    let (origmask, pollmask, signal_received) = setup_siginterm_handler()?;
+
     let (display_socket, sock_cleanup) = unix_socket_create_and_bind(
         &PathBuf::from(display),
         cwd,
@@ -1515,6 +1559,9 @@ fn run_server_multi(
         opt_x,
         &mut xwls_child,
         &mut connections,
+        origmask,
+        pollmask,
+        signal_received,
     );
     /* Unlink the X socket if one was created */
     drop(opt_cleanup);
@@ -1523,7 +1570,8 @@ fn run_server_multi(
         /* xwayland-satellite has no means to communicate that there are no longer
          * any clients connected to it, so waypipe cannot practically wait for those
          * to detach like it can for Wayland connections; therefore, kill it when
-         * the command being run exits */
+         * the command being run exits. It does not need a clean shutdown. */
+        debug!("Killing xwayland-satellite subprocess");
         if let Err(e) = child.kill() {
             debug!(
                 "Failed to send kill signal to xwayland-satellite subprocess: {:?}",
@@ -1562,8 +1610,10 @@ fn run_server_multi(
     sock_err?;
 
     debug!("Shutting down");
-    // Wait for subprocesses to
-    wait_for_connnections(connections);
+    // Wait for subprocesses to exit
+    if !signal_received.load(Ordering::Relaxed) {
+        wait_for_connnections(connections);
+    }
     debug!("Done");
     Ok(exit)
 }
@@ -1575,6 +1625,9 @@ fn run_client_oneshot(
     wayland_fd: OwnedFd,
     socket_path: &SocketSpec,
     cwd: &OwnedFd,
+    origmask: signal::SigSet,
+    mut pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
 ) -> Result<ExitCode, String> {
     let (channel_socket, sock_cleanup) =
         socket_create_and_bind(socket_path, cwd, socket::SockFlag::SOCK_CLOEXEC)?;
@@ -1585,6 +1638,10 @@ fn run_client_oneshot(
     /* After the socket has been created, start ssh if necessary */
     let mut cmd_child: Option<std::process::Child> = None;
     if let Some(command_seq) = command {
+        origmask
+            .thread_set_mask()
+            .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
+
         cmd_child = Some(
             std::process::Command::new(command_seq[0])
                 .args(&command_seq[1..])
@@ -1593,8 +1650,87 @@ fn run_client_oneshot(
                 .spawn()
                 .map_err(|x| tag!("Failed to run program {:?}: {}", command_seq[0], x))?,
         );
+
+        (origmask | siginterm_mask())
+            .thread_set_mask()
+            .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Ok(ExitCode::FAILURE);
+        }
     }
+    setup_sigchld_handler()?;
+    pollmask.remove(signal::SIGCHLD);
+
     let link_fd = loop {
+        /* Handle any child process exits (including the case where cmd_child exited immediately)*/
+        loop {
+            let res = wait::waitid(
+                wait::Id::All,
+                wait::WaitPidFlag::WEXITED
+                    | wait::WaitPidFlag::WNOHANG
+                    | wait::WaitPidFlag::WNOWAIT,
+            );
+            match res {
+                Ok(status) => {
+                    let pid = match status {
+                        wait::WaitStatus::Exited(pid, _code) => pid,
+                        wait::WaitStatus::Signaled(pid, _signal, _bool) => pid,
+                        wait::WaitStatus::StillAlive => {
+                            break;
+                        }
+                        _ => {
+                            panic!("Unexpected process status: {:?}", status);
+                        }
+                    };
+
+                    if let Some(ref mut c) = cmd_child {
+                        if pid.as_raw() as u32 == c.id() {
+                            let _ = c.wait();
+                            debug!("Exiting early, main command has stopped without connecting");
+                            return Ok(ExitCode::FAILURE);
+                        }
+                    }
+                    let status = wait::waitpid(pid, Some(wait::WaitPidFlag::WNOHANG));
+                    error!(
+                        "Received SIGCHLD for unexpected child {}: {:?}",
+                        pid.as_raw(),
+                        status
+                    );
+                    continue;
+                }
+                Err(Errno::ECHILD) => {
+                    /* no children to wait for; can happen if no command is run */
+                    break;
+                }
+                Err(errno) => {
+                    assert!(errno == Errno::EINTR);
+                    break;
+                }
+            }
+        }
+
+        /* Wait for SIGCHLD or socket connection */
+        let mut pfds = [PollFd::new(channel_socket.as_fd(), PollFlags::POLLIN)];
+        let res = nix::poll::ppoll(&mut pfds, None, Some(pollmask));
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Ok(ExitCode::FAILURE);
+        }
+
+        if let Err(errno) = res {
+            assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
+            continue;
+        }
+
+        let rev = pfds[0].revents().unwrap();
+        if rev.contains(PollFlags::POLLERR) {
+            return Err(tag!("Error on channel connection listener socket"));
+        }
+        if !rev.contains(PollFlags::POLLIN) {
+            continue;
+        }
+
         let res = socket::accept(channel_socket.as_raw_fd());
         match res {
             Ok(conn_fd) => {
@@ -1618,7 +1754,11 @@ fn run_client_oneshot(
 
     handle_client_conn(link_fd, wayland_fd, options)?;
 
-    let exit = wait_for_child(cmd_child)?;
+    let exit = if let Some(child) = cmd_child {
+        wait_for_child(child)?
+    } else {
+        ExitCode::SUCCESS
+    };
     debug!("Done");
     Ok(exit)
 }
@@ -1626,13 +1766,19 @@ fn run_client_oneshot(
 /** No-op signal handler (used to ensure SIGCHLD interrupts poll) */
 extern "C" fn noop_signal_handler(_: i32) {}
 
-/** Inner function for `run_client_multi`, used to ensure its cleanup always runs */
+/** Inner function for `run_client_multi`, used to ensure its cleanup always runs.
+ *
+ * Returns Ok(None) if exiting due to signal, Ok(Some) if cmd_child exists and died.
+ */
 fn run_client_inner(
     channel_socket: &OwnedFd,
     command: Option<&[&OsStr]>,
     conn_args: &[&OsStr],
     wayland_display: &OsStr,
     connections: &mut BTreeMap<u32, std::process::Child>,
+    origmask: signal::SigSet,
+    mut pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
 ) -> Result<Option<std::process::Child>, String> {
     socket::listen(&channel_socket, socket::Backlog::MAXCONN)
         .map_err(|x| tag!("Failed to listen to socket: {}", x))?;
@@ -1640,6 +1786,10 @@ fn run_client_inner(
     /* Only run ssh once the necessary socket to forward has been set up */
     let mut cmd_child: Option<std::process::Child> = None;
     if let Some(command_seq) = command {
+        origmask
+            .thread_set_mask()
+            .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
+
         cmd_child = Some(
             std::process::Command::new(command_seq[0])
                 .args(&command_seq[1..])
@@ -1648,11 +1798,20 @@ fn run_client_inner(
                 .spawn()
                 .map_err(|x| tag!("Failed to run program {:?}: {}", command_seq[0], x))?,
         );
+
+        (origmask | siginterm_mask())
+            .thread_set_mask()
+            .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Ok(None);
+        }
     }
 
     /* Block SIGCHLD _after_ spawning subprocess, to avoid having cmd_child inherit
      * signal disposition changes; note this process should be single threaded. */
-    let pollmask = setup_sigchld_handler()?;
+    setup_sigchld_handler()?;
+    pollmask.remove(signal::SIGCHLD);
 
     /* Collect path to self now, instead of later, for use when spawning subprocesses.
      * (When the executable is deleted, /proc/self/exe is modified with a " (deleted)"
@@ -1713,6 +1872,11 @@ fn run_client_inner(
         /* Wait for SIGCHLD or socket connection */
         let mut pfds = [PollFd::new(channel_socket.as_fd(), PollFlags::POLLIN)];
         let res = nix::poll::ppoll(&mut pfds, None, Some(pollmask));
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Ok(None);
+        }
+
         if let Err(errno) = res {
             assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
             continue;
@@ -1720,8 +1884,7 @@ fn run_client_inner(
 
         let rev = pfds[0].revents().unwrap();
         if rev.contains(PollFlags::POLLERR) {
-            debug!("Exiting, socket error");
-            break 'outer;
+            return Err(tag!("Error on channel connection listener socket"));
         }
         if !rev.contains(PollFlags::POLLIN) {
             continue;
@@ -1771,6 +1934,9 @@ fn run_client_multi(
     wayland_display: &OsStr,
     anti_staircase: bool,
     cwd: &OwnedFd,
+    origmask: signal::SigSet,
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
 ) -> Result<ExitCode, String> {
     let mut conn_strings = Vec::new();
     let conn_args = build_connection_command(
@@ -1794,13 +1960,25 @@ fn run_client_multi(
         &conn_args,
         wayland_display,
         &mut connections,
+        origmask,
+        pollmask,
+        signal_received,
     )?;
     drop(sock_cleanup);
 
     debug!("Shutting down");
-    wait_for_connnections(connections);
+    let signal_exit = signal_received.load(Ordering::Relaxed);
+    if !signal_exit {
+        wait_for_connnections(connections);
+    }
 
-    let exit = wait_for_child(cmd_child)?;
+    let exit = if signal_exit {
+        ExitCode::FAILURE
+    } else if let Some(child) = cmd_child {
+        wait_for_child(child)?
+    } else {
+        ExitCode::FAILURE
+    };
     debug!("Done");
     Ok(exit)
 }
@@ -1816,14 +1994,26 @@ fn run_client(
     wayland_socket: Option<OwnedFd>,
     secctx: Option<&str>,
 ) -> Result<ExitCode, String> {
+    let (origmask, pollmask, signal_received) = setup_siginterm_handler()?;
+
     if let Some(app_id) = secctx {
-        let (wayland_disp, sock_cleanup, close_fd) = setup_secctx(cwd, app_id, wayland_socket)?;
+        let (wayland_disp, sock_cleanup, close_fd) =
+            setup_secctx(cwd, app_id, wayland_socket, pollmask, signal_received)?;
 
         if oneshot {
             let c = connect_to_display_at(cwd, Path::new(&wayland_disp))?;
             drop(sock_cleanup);
             drop(close_fd);
-            run_client_oneshot(command, opts, c, socket_path, cwd)
+            run_client_oneshot(
+                command,
+                opts,
+                c,
+                socket_path,
+                cwd,
+                origmask,
+                pollmask,
+                signal_received,
+            )
         } else {
             let r = run_client_multi(
                 command,
@@ -1832,6 +2022,9 @@ fn run_client(
                 &wayland_disp,
                 anti_staircase,
                 cwd,
+                origmask,
+                pollmask,
+                signal_received,
             );
             drop(close_fd);
             drop(sock_cleanup);
@@ -1843,7 +2036,16 @@ fn run_client(
         } else {
             connect_to_wayland_display(cwd)?
         };
-        run_client_oneshot(command, opts, wayland_fd, socket_path, cwd)
+        run_client_oneshot(
+            command,
+            opts,
+            wayland_fd,
+            socket_path,
+            cwd,
+            origmask,
+            pollmask,
+            signal_received,
+        )
     } else {
         let wayland_disp = std::env::var_os("WAYLAND_DISPLAY").ok_or_else(|| tag!("The environment variable WAYLAND_DISPLAY is not set, cannot connect to Wayland server."))?;
         run_client_multi(
@@ -1853,6 +2055,9 @@ fn run_client(
             &wayland_disp,
             anti_staircase,
             cwd,
+            origmask,
+            pollmask,
+            signal_received,
         )
     }
 }
@@ -1863,6 +2068,8 @@ fn setup_secctx(
     cwd: &OwnedFd,
     app_id: &str,
     wayland_socket: Option<OwnedFd>,
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
 ) -> Result<(OsString, FileCleanup, OwnedFd), String> {
     let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR");
     let mut secctx_sock_path = PathBuf::from(xdg_runtime.as_deref().unwrap_or(OsStr::new("/tmp/")));
@@ -1888,17 +2095,17 @@ fn setup_secctx(
         connect_to_wayland_display(cwd)?
     };
 
-    let flags = fcntl::fcntl(&wayland_conn, fcntl::FcntlArg::F_GETFL)
-        .map_err(|x| tag!("Failed to get wayland socket flags: {}", x))?;
-    let mut flags = fcntl::OFlag::from_bits(flags).unwrap();
-    flags.remove(fcntl::OFlag::O_NONBLOCK);
-    fcntl::fcntl(&wayland_conn, fcntl::FcntlArg::F_SETFL(flags))
-        .map_err(|x| tag!("Failed to set wayland socket flags: {}", x))?;
-
     let (close_r, close_w) = unistd::pipe2(fcntl::OFlag::O_CLOEXEC | fcntl::OFlag::O_NONBLOCK)
         .map_err(|x| tag!("Failed to create pipe: {:?}", x))?;
 
-    secctx::provide_secctx(wayland_conn, app_id, sock, close_r)?;
+    secctx::provide_secctx(
+        wayland_conn,
+        app_id,
+        sock,
+        close_r,
+        pollmask,
+        signal_received,
+    )?;
 
     debug!("Security context is ready");
     Ok((secctx_sock_path.into_os_string(), sock_cleanup, close_w))
